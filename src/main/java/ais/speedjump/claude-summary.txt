@@ -1,0 +1,90 @@
+
+  Die Klassen:
+
+  - UnplausibleSpeedDetector — die eigentliche KeyedProcessFunction<Long, AisPresence, UnplausibleSpeedEvent> (keyed by
+  MMSI)
+  - SpeedJumpConfig — alle Tuning-Parameter mit Defaults, serialisierbar
+  - SpeedHistory — Ringpuffer der letzten 50 validen Geschwindigkeiten mit Q3 + IQR-Fence
+  - TrackPoint, UnplausibleSpeedEvent, GeoUtils — State-POJO, Event-POJO (mmsi, timestamp, Koordinaten, eventType),
+  Haversine/Knoten-Umrechnung
+
+  So funktioniert die Erkennung:
+
+  Pro Punkt wird die Distanz zum Anker (dem letzten plausiblen Fix) berechnet, davon 2 × gpsErrorMeters abgezogen (beide
+  Fixe können daneben liegen) und daraus die beweisbare Mindestgeschwindigkeit abgeleitet. Die wird gegen min(hardMax,
+  adaptiverThreshold) geprüft, wobei der adaptive Threshold erst ab 10 Samples greift und nach unten auf
+  adaptiveFloorKnots (20 kn) begrenzt ist.
+
+  Warum das eure beiden Probleme adressiert:
+
+  False Negatives:
+  - Ein geflaggter Punkt aktualisiert den Anker nicht. In naiven Implementierungen wird die letzte Position immer
+  nachgezogen — dann "heilt" sich ein Ausreißer selbst und Folgesprünge relativ zur echten Route werden übersehen.
+  - In die Geschwindigkeits-Historie fließen nur akzeptierte Punkte ein. Sonst blähen die Sprung-Geschwindigkeiten Q3
+  und IQR auf und der adaptive Threshold wird über Zeit blind.
+
+  False Positives:
+  - Der GPS-Fehler-Abzug vor der Geschwindigkeitsberechnung entschärft das größte Problem: bei kleinem Δt (AIS meldet in
+  Fahrt alle 2–10 s) erzeugt reines dist/Δt aus 100 m GPS-Rauschen scheinbare Geschwindigkeiten von 40–80 kn.
+  - Die Historie wird nicht pro Nachricht gesampelt, sondern über eine Baseline von mindestens 60 s (sampleIntervalMs).
+  Das verdünnt das Rauschen in den Samples und macht die Statistik unabhängig von der Meldefrequenz. Lücken > 10 min
+  werden verworfen, weil Durchschnittsgeschwindigkeiten darüber nichts aussagen.
+  - adaptiveFloorKnots verhindert, dass ein Schiff mit gleichförmig langsamer Historie (winziger IQR) bei einem normalen
+  Beschleunigen geflaggt wird — das ergänzt eure Mindestgeschwindigkeits-Regel (minSpeedKnots, hält Liegezeiten aus der
+  Statistik).
+  - iqrFactor steht auf 2.5 statt der klassischen 1.5 — bei AIS-Daten ist 1.5 erfahrungsgemäß zu aggressiv; das ist euer
+  wichtigster Stellhebel zwischen Sensitivität und FP-Rate.
+  - Δt ≤ 0 (Duplikate/Out-of-order) und ungültige Koordinaten (91/181-Marker, 0/0) werden verworfen.
+
+  Resync: Nach maxConsecutiveJumps (3) unplausiblen Punkten in Folge akzeptiert der Detektor die neue Position —
+  entweder war der Anker selbst der Ausreißer, oder das Schiff hat sich während einer Empfangslücke real bewegt. Ohne
+  das würde ein einziger als Anker akzeptierter Ausreißer endlos Events produzieren.
+
+  Anzumerken: Ich gehe davon aus, dass timestamp Epoch-Millis ist und die MMSI als Long-Key vorliegt — falls euer
+  Avro-Typ da abweicht, sind das die einzigen Stellen zum Anpassen (toKnots und die Generics-Signatur). Der State
+  bekommt eine TTL von 48 h, damit Schiffe, die den Empfangsbereich verlassen, keinen State-Leak erzeugen. Ein Wert, den
+  ihr gegen echte Daten kalibrieren solltet, ist gpsErrorMeters = 100 — das ist bewusst großzügig; wenn eure
+  Empfangsqualität besser ist, macht ein kleinerer Wert den Detektor deutlich sensibler für kurze Sprünge.
+
+
+___ Performance
+
+● Kurzantwort: Ja, locker. 1 Mrd. Nachrichten/Tag sind im Schnitt ~11.600 Events/s (Spitzen vielleicht 30–50k/s). Die
+  Rechenarbeit pro Event ist trivial — eine Haversine (ein paar Trigonometrie-Aufrufe), ein paar Vergleiche und im
+  schlimmsten Fall das Sortieren von 50 Doubles. Das liegt im Bereich von unter einer Mikrosekunde pro Event. Ein
+  Flink-Job mit Parallelität 4–8 verarbeitet das mit deutlichem Puffer; die CPU-Zeit geht dabei erfahrungsgemäß gar
+  nicht in den Algorithmus, sondern in Avro-Deserialisierung, den Netzwerk-Shuffle durch keyBy und die State-Zugriffe.
+
+  Falls es doch eng wird, hier die Optimierungen in absteigender Wirkung:
+
+  1. State-Backend prüfen — der mit Abstand größte Hebel. Der State pro Schiff ist winzig (~500 Bytes: 2 TrackPoints, 50
+  Doubles, ein Int). Selbst bei einer Million aktiver MMSIs sind das nur ein paar hundert MB. Das passt problemlos ins
+  HashMapStateBackend (Heap). Wenn ihr RocksDB verwendet, zahlt ihr pro State-Zugriff Serialisierung/Deserialisierung —
+  das ist typischerweise Faktor 5–10 gegenüber Heap-State. Checkpoints bleiben mit Heap-Backend bei dieser State-Größe
+  unkritisch.
+
+  2. Die vier ValueStates zu einem POJO zusammenfassen. Aktuell macht processElement bis zu 4 State-Reads und 3 Writes.
+  Ein einzelner ValueState<VesselState> (Anker, Sample-Baseline, Historie, Jump-Counter in einer Klasse) reduziert das
+  auf 1 Read + 1 Write. Auf Heap-State moderat wirksam, auf RocksDB sehr.
+
+  3. Early-Out vor dem Threshold. Der Threshold kann nie unter adaptiveFloorKnots (20 kn) liegen — eine Konstante aus
+  der Config. Wenn provableSpeedKn < adaptiveFloorKnots, kann der Punkt also nie geflaggt werden, und man kann sich das
+  Laden der Historie und die Quantilberechnung komplett sparen. Da der Großteil der AIS-Meldungen von liegenden oder
+  langsamen Schiffen kommt (und der GPS-Abzug viele beweisbare Geschwindigkeiten auf 0 drückt), nimmt dieser Pfad
+  geschätzt 80–90 % der Events.
+
+  4. Threshold cachen statt pro Event rechnen. robustMaxKnots sortiert bei jedem Event 50 Werte, obwohl sich die
+  Historie höchstens einmal pro sampleIntervalMs (60 s) pro Schiff ändert. Threshold beim Einfügen eines Samples einmal
+  berechnen, im State ablegen, in processElement nur noch lesen. Macht den Hot Path zu reinem O(1).
+
+  5. Serialisierung und Allokationen. Sicherstellen, dass TrackPoint, SpeedHistory etc. vom Flink-POJO-Serializer
+  erkannt werden und nicht auf Kryo fallen (Log beim Jobstart prüfen bzw. pipeline.generic-types: false zum Erzwingen).
+  Zusätzlich env.getConfig().enableObjectReuse() und die new TrackPoint(...)-Allokationen durch Mutation der bestehenden
+  State-Objekte ersetzen — reduziert GC-Druck bei zweistelligen k-Events/s spürbar.
+
+  6. Vorfiltern vor dem keyBy. Die Koordinaten-Validierung (91/181, 0/0) in eine filter()/flatMap() vor dem keyBy
+  ziehen. Ungültige Datensätze werden dann gar nicht erst über das Netzwerk geshuffelt.
+
+  Die Reihenfolge, in der ich es angehen würde: erst 3 und 4 (kleine Codeänderungen, machen den Algorithmus selbst
+  praktisch kostenlos), dann 1 und 2 nur, falls Backpressure tatsächlich beim State liegt. Punkt 5 und 6 sind
+  Feinschliff. Sag Bescheid, wenn ich 2–4 direkt in den Code einbauen soll — das ist eine überschaubare Umstellung.
